@@ -1,4 +1,7 @@
 """
+Revenue Forecast - Revenue Forecasting Script
+Forecast future revenue based on LM Work On Hand
+
 Usage:
 1. Install dependencies: pip install pandas openpyxl numpy
 2. Close all Excel files [WARNING]
@@ -27,10 +30,11 @@ def generate_month_range(start_year, start_month, end_year, end_month):
 # Forecast months - can be extended to any range (e.g., 2025-10 to 2026-12)
 
 # Option 1:  # Forecast months
+# FORECAST_MONTHS = ['2026-01']
 FORECAST_MONTHS = ['2026-01', '2026-02', '2026-03', '2026-04', '2026-05', '2026-06']
 
 # Option 2: Generate range programmatically (uncomment to use)
-# FORECAST_MONTHS = generate_month_range(2026, 1, 2026, 12)
+# FORECAST_MONTHS = generate_month_range(2026, 1, 2026, 12)  # 2025-12 to 2026-12
 
 CUTOFF_DATE = '2025-12-31'  # Cutoff date for LM Work On Hand
 
@@ -329,6 +333,16 @@ def load_lm_work_on_hand_from_db(return_detail=False, service_group_mapping_df=N
 
 
 def load_tat_data(tat_file_path, service_group_mapping_df=None):
+    """
+    Load and process TAT Rate.xlsx with two sheets: TAT Rate Region and TAT Rate Table
+    
+    Args:
+        tat_file_path: Path to TAT Rate.xlsx file
+        service_group_mapping_df: Optional service group mapping dataframe
+    
+    Returns:
+        tuple: (df_tat_region, df_tat_table) or (None, None) if loading fails
+    """
     if not tat_file_path or not os.path.exists(tat_file_path):
         print(f"  [WARNING] TAT Rate.xlsx not found at {tat_file_path}")
         return None, None
@@ -353,7 +367,7 @@ def load_tat_data(tat_file_path, service_group_mapping_df=None):
                     df_tat_region = excel_data[sheet_name].copy()
                     print(f"  [OK] Loaded {sheet_name} sheet as TAT Rate Region: {len(df_tat_region)} rows")
                     break
-
+        
         # Load TAT Rate Table sheet
         df_tat_table = None
         if 'TAT Rate Table' in excel_data:
@@ -382,6 +396,25 @@ def load_tat_data(tat_file_path, service_group_mapping_df=None):
 
 
 def get_booked_closed_sheet_name(year, month):
+    """
+    Determine which sheet name to use in Booked_Closed.xlsx based on year and month
+
+    Sheet mapping rules:
+    - year=2024, month=1-4 → '2024P1'
+    - year=2024, month=5-8 → '2024P2'
+    - year=2024, month=9-12 → '2024P3'
+    - year=2025, month=1-4 → '2025P1'
+    - year=2025, month=5-8 → '2025P2'
+    - year=2025, month=9-12 → '2025P3'
+    - For other years → 'Export'
+
+    Args:
+        year: Fiscal year (e.g., 2024, 2025)
+        month: Month number (1-12)
+
+    Returns:
+        str: Sheet name (e.g., '2024P1', '2025P2', '2025P3', 'Export')
+    """
     if year == 2024 or year == 2025:
         if 1 <= month <= 4:
             return f"{year}P1"
@@ -622,6 +655,12 @@ def _resuffix_keymatch(val, fcst_month):
 
 
 def _lookup_tat_cons_for_row(row, df_region, df_table, fcst_month):
+    """
+    Lookup TAT (Cons) for one LM WOH row.
+    TAT (Cons) = IF(ISBLANK(Region), Subregion, Region).
+    Uses KeyMatch(region) and KeyMatch(subregion) from row; resuffix for fcst_month.
+    Returns float rate or 0.0 if no match.
+    """
     k_reg = _resuffix_keymatch(row.get('KeyMatch(region)'), fcst_month)
     k_sub = _resuffix_keymatch(row.get('KeyMatch(subregion)'), fcst_month)
     k_reg = str(k_reg or '').strip() if k_reg and str(k_reg) not in ('', 'nan', 'None') else None
@@ -671,6 +710,17 @@ def filter_tat_dfs_for_forecast(df_tat_region, df_tat_table, year, month_num):
 
 
 def merge_tat_data_and_calculate_rates(lm_woh_detail_df, df_tat_region, df_tat_table, year, month_num, region_mapping_df=None):
+    """
+    Calculate O2RE Turnover Rate and NonO2RE Turnover Rate per user spec:
+    
+    1. TAT Rate Region: match KeyMatch(region) with LM_Work_On_Hand KeyMatch(region),
+       get Avg Rate(Region) split by Type -> O2RE_Avg Rate(Region), NonO2RE_Avg Rate(Region)
+    2. TAT Rate Table: match KeyMatch(subregion) with LM_Work_On_Hand KeyMatch(subregion),
+       get Avg Rate split by Type -> O2RE_Avg Rate(subregion), NonO2RE_Avg Rate(subregion)
+    3. TAT (Cons) = IF(ISBLANK(Region), Subregion, Region) per row
+    4. Avg Rate boundary: IF(r < 0 || r > 0.85, 0, r) per DAX2PY.md
+    5. Average of TAT Rate = simple average of all matched TAT (Cons) values (like PowerBI)
+    """
     if lm_woh_detail_df is None or len(lm_woh_detail_df) == 0:
         return 0.0, 0.0
     if (df_tat_region is None or len(df_tat_region) == 0) and (df_tat_table is None or len(df_tat_table) == 0):
@@ -743,9 +793,9 @@ def merge_tat_data_and_calculate_rates(lm_woh_detail_df, df_tat_region, df_tat_t
     region_key_col = 'KeyMatch(region)'
     subregion_key_col = 'KeyMatch(subregion)'
     
-    # Simple average: collect all matched TAT (Cons) values per category (like PowerBI)
-    o2re_matched_tat_rates = []
-    nono2re_matched_tat_rates = []
+    # Collect (balance, tat_cons) per row for weighted average (matches PowerBI: Rev fcst-tat = Sum(LM WoH * TAT per row))
+    o2re_balance_tat_pairs = []  # [(balance, tat), ...]
+    nono2re_balance_tat_pairs = []
     
     o2re_sub_avg = None
     nono2re_sub_avg = None
@@ -860,19 +910,31 @@ def merge_tat_data_and_calculate_rates(lm_woh_detail_df, df_tat_region, df_tat_t
         # Clamp to [0, 0.85] per DAX2PY.md: Avg Rate = IF(r < 0 || r > 0.85, 0, r)
         tat_cons = 0.0 if (tat_cons < 0 or tat_cons > 0.85) else tat_cons
         
+        bal = float(pd.to_numeric(row.get(balance_col, 0), errors='coerce')) if balance_col else 0.0
+        if bal <= 0 or (bal != bal):  # skip NaN
+            continue
         if is_o2re:
-            o2re_matched_tat_rates.append(tat_cons)
+            o2re_balance_tat_pairs.append((bal, tat_cons))
         else:
-            nono2re_matched_tat_rates.append(tat_cons)
+            nono2re_balance_tat_pairs.append((bal, tat_cons))
     
-    o2re_turnover_rate = float(np.mean(o2re_matched_tat_rates)) if len(o2re_matched_tat_rates) > 0 else 0.0
-    nono2re_turnover_rate = float(np.mean(nono2re_matched_tat_rates)) if len(nono2re_matched_tat_rates) > 0 else 0.0
+    # Weighted average TAT = Sum(balance * tat) / Sum(balance) to match PowerBI row-level Rev fcst-tat
+    def _weighted_tat(pairs):
+        if not pairs:
+            return 0.0
+        total_bal = sum(b for b, _ in pairs)
+        if total_bal <= 0:
+            return 0.0
+        weighted_sum = sum(b * t for b, t in pairs)
+        return weighted_sum / total_bal
+    o2re_turnover_rate = _weighted_tat(o2re_balance_tat_pairs)
+    nono2re_turnover_rate = _weighted_tat(nono2re_balance_tat_pairs)
     o2re_turnover_rate = min(0.85, max(0.0, o2re_turnover_rate))
     nono2re_turnover_rate = min(0.85, max(0.0, nono2re_turnover_rate))
     o2re_turnover_rate = round(o2re_turnover_rate, 4)
     nono2re_turnover_rate = round(nono2re_turnover_rate, 4)
-    print(f"  O2RE TAT Rate: {o2re_turnover_rate:.4f} ({o2re_turnover_rate*100:.2f}%), matched={len(o2re_matched_tat_rates)} rows (simple avg)")
-    print(f"  NonO2RE TAT Rate: {nono2re_turnover_rate:.4f} ({nono2re_turnover_rate*100:.2f}%), matched={len(nono2re_matched_tat_rates)} rows (simple avg)")
+    print(f"  O2RE TAT Rate: {o2re_turnover_rate:.4f} ({o2re_turnover_rate*100:.2f}%), matched={len(o2re_balance_tat_pairs)} rows (weighted avg by balance)")
+    print(f"  NonO2RE TAT Rate: {nono2re_turnover_rate:.4f} ({nono2re_turnover_rate*100:.2f}%), matched={len(nono2re_balance_tat_pairs)} rows (weighted avg by balance)")
     
     return o2re_turnover_rate, nono2re_turnover_rate
 
@@ -909,6 +971,7 @@ def calculate_booked_closed(df, months, return_detail=False):
         print("  Returning zeros")
         return {m: 0 for m in months}
 
+    # Filter out 'Ongoing Certification Services' if present
     if service_group_col and service_group_col in data.columns:
         before_filter = len(data)
         data = data[data[service_group_col] != 'Ongoing Certification Services']
@@ -916,6 +979,7 @@ def calculate_booked_closed(df, months, return_detail=False):
         if before_filter != after_filter:
             print(f"  Filtered out 'Ongoing Certification Services': {before_filter - after_filter} rows removed")
 
+    # Fiscal Year > 2023, if available
     try:
         fiscal_year_numeric = pd.to_numeric(data[fiscal_year_col], errors='coerce')
         before_filter = len(data)
@@ -926,6 +990,7 @@ def calculate_booked_closed(df, months, return_detail=False):
     except Exception as e:
         print(f"  [WARNING] Warning: Could not filter by Fiscal Year: {e}")
 
+    # Convert dates to datetime
     try:
         data[order_line_dt_col] = pd.to_datetime(data[order_line_dt_col], errors='coerce')
         data[task_ff_dt_col] = pd.to_datetime(data[task_ff_dt_col], errors='coerce')
@@ -933,51 +998,67 @@ def calculate_booked_closed(df, months, return_detail=False):
         print(f"  [WARNING] Error converting dates: {e}")
         return {m: 0 for m in months}
 
-
+    # Calculation Steps:
+    # Step 1: Order line creation MthYr = FORMAT(order_line_creation_dt,"MMM-YY")
     data['Order_Line_Creation_MthYr'] = data[order_line_dt_col].dt.strftime('%b-%y')
 
+    # Step 2: Task FF Month = Format(Task_fulfillmnt_complt_date,"Mmm-YY")
     data['Task_FF_Month'] = data[task_ff_dt_col].dt.strftime('%b-%y')
 
+    # Step 3: New Orders or Open Orders = IF(Order line creation MthYr == Task FF Month, "New Orders", "From Open Orders")
     data['New_Orders_or_Open_Orders'] = data.apply(
         lambda row: 'New Orders' if row['Order_Line_Creation_MthYr'] == row['Task_FF_Month'] else 'From Open Orders',
         axis=1
     )
 
+    # Alternative: vectorized approach (faster)
     data['New_Orders'] = (data['Order_Line_Creation_MthYr'] == data['Task_FF_Month'])
 
+    # Step 4: Fulfillment-Hold Budget Rate = Fulfillment Complete USD Budget Rate - Fulfillment Hold Budget Rate
     fulfillment_budget_numeric = pd.to_numeric(data[fulfillment_budget_col], errors='coerce').fillna(0)
     hold_budget_numeric = pd.to_numeric(data[hold_budget_col], errors='coerce').fillna(0)
     data['Fulfillment_Hold_Budget_Rate'] = fulfillment_budget_numeric - hold_budget_numeric
 
+    # Step 5: Booked closed at same month = IF(New Orders or Open Orders == "New Orders", Fulfillment-Hold Budget Rate, BLANK())
+    # In Python, BLANK() becomes NaN or 0. We use 0 for consistency
     data['Booked_Closed_at_Same_Month'] = data.apply(
         lambda row: row['Fulfillment_Hold_Budget_Rate'] if row['New_Orders'] else 0,
         axis=1
     )
 
+    # Alternative vectorized approach (faster and more efficient)
     data['Booked_Closed_Same_Month'] = data['Fulfillment_Hold_Budget_Rate'].where(data['New_Orders'], 0)
 
+    # Add Recognition_Group column based on fulfillment_system
     fulfillment_system_col = find_column(data, ['fulfillment_system', 'fulfillment system', 'Fulfillment System'])
     if fulfillment_system_col and fulfillment_system_col in data.columns:
         data = add_recognition_group_column(data, fulfillment_system_col, 'fulfillment_system')
     else:
+        # If fulfillment_system column not found, try to infer from other columns
         data['Recognition_Group'] = None
 
     detail_results = {} if return_detail else None
 
+    # Aggregate per requested months by Fiscal Year and Fiscal Period
     for month in months:
         year, month_num = map(int, month.split('-'))
 
+        # Filter by Fiscal Year and Fiscal Period
         fiscal_year_numeric = pd.to_numeric(data[fiscal_year_col], errors='coerce')
         fiscal_period_numeric = pd.to_numeric(data[fiscal_period_col], errors='coerce')
 
         month_mask = (fiscal_year_numeric == year) & (fiscal_period_numeric == month_num)
         total = data.loc[month_mask, 'Booked_Closed_Same_Month'].sum()
+        # Ensure total is a pure Python float, not numpy or cell object
         results[month] = to_python_float(total)
         print(f"  {month}: Booked Closed = ${results[month]:,.2f} (Fiscal Year={year}, Fiscal Period={month_num})")
 
         if return_detail:
+            # Create detailed DataFrame for this month
             month_data = data[month_mask].copy()
             if len(month_data) > 0:
+                # Map columns according to requirements
+                # All columns should already be mapped from load_booked_closed_data
                 detail_df = month_data.copy()
                 detail_df['Booked_Closed'] = detail_df['Booked_Closed_Same_Month']
                 detail_results[month] = detail_df
@@ -992,6 +1073,7 @@ def load_excel_file(file_path, sheet_name=None):
     try:
         data = pd.read_excel(file_path, engine='openpyxl', sheet_name=sheet_name)
 
+        # If multiple sheets were returned (sheet_name=None), select an appropriate one
         if isinstance(data, dict):
             if 'Export' in data:
                 df = data['Export']
@@ -1024,6 +1106,7 @@ def load_606_new_orders_data():
                 print("  [WARNING] 606 new orders.xlsx is empty or cannot be loaded")
                 return {month: 0 for month in FORECAST_MONTHS}
             
+            # Find required columns
             year_col = find_column(df, ['Year', 'year', 'Fiscal Year', 'fiscal_year', 'fiscal year'])
             month_col = find_column(df, ['MonthNumber', 'Fiscal Month', 'fiscal_month', 'fiscal month'])
             amount_col = find_column(df, ['606 Rev accrual(final) bud Rate', '606 Rev accrual(final) bud rate', 
@@ -1036,10 +1119,12 @@ def load_606_new_orders_data():
                 print(f"    Amount column: {amount_col}")
                 return {month: 0 for month in FORECAST_MONTHS}
             
+            # Convert to numeric
             df[year_col] = pd.to_numeric(df[year_col], errors='coerce')
             df[month_col] = pd.to_numeric(df[month_col], errors='coerce')
             df[amount_col] = pd.to_numeric(df[amount_col], errors='coerce').fillna(0)
             
+            # Filter Year > 2023 (as per PowerBI logic)
             df = df[df[year_col] > 2023]
             
             results = {}
@@ -1047,9 +1132,11 @@ def load_606_new_orders_data():
                 year, month_num = map(int, month.split('-'))
                 prev_year = year - 1
                 
+                # Filter by prev_year and month_num
                 month_mask = (df[year_col] == prev_year) & (df[month_col] == month_num)
                 filtered_rows = month_mask.sum()
                 
+                # Sum the filtered "606 Rev accrual(final) bud Rate" values
                 total = df.loc[month_mask, amount_col].sum()
                 total = to_python_float(total)
                 results[month] = total
@@ -1084,6 +1171,7 @@ def load_606_new_orders_detail_data(prev_year, month_num, service_group_mapping_
             print("  [WARNING] 606 new orders.xlsx is empty or cannot be loaded")
             return None
         
+        # Find required columns
         year_col = find_column(df, ['Year', 'year', 'Fiscal Year', 'fiscal_year', 'fiscal year'])
         month_col = find_column(df, ['MonthNumber', 'Fiscal Month'])
         open_order_walk_col = find_column(df, ['Open Order Walk', 'open order walk', 'OpenOrderWalk', 'open_order_walk'])
@@ -1092,23 +1180,28 @@ def load_606_new_orders_detail_data(prev_year, month_num, service_group_mapping_
             print("  [WARNING] Cannot find required columns (Year, Month) in 606 new orders.xlsx")
             return None
         
+        # Convert to numeric
         df[year_col] = pd.to_numeric(df[year_col], errors='coerce')
         df[month_col] = pd.to_numeric(df[month_col], errors='coerce')
         
+        # Filter by prev_year and month_num
         df = df[(df[year_col] == prev_year) & (df[month_col] == month_num)].copy()
         
         if len(df) == 0:
             print(f"  [INFO] No data found for Year={prev_year}, Month={month_num}")
             return None
         
+        # Add Source column: Source = "O2Re" + Open Order Walk value
         if open_order_walk_col and open_order_walk_col in df.columns:
             df['Source'] = 'O2Re' + df[open_order_walk_col].astype(str)
         else:
             print("  [WARNING] Cannot find 'Open Order Walk' column, using empty Source")
             df['Source'] = ''
         
+        # Add Recognition_Group using add_recognition_group_column function
         df = add_recognition_group_column(df, 'Source', 'woh_group')
         
+        # Map columns to standard names
         cou_col = find_column(df, ['COU', 'cou'])
         sub_unit_col = find_column(df, ['Sub unit.', 'Sub unit', 'Sub Unit', 'sub_unit', 'sub unit'])
         service_group_col = find_column(df, ['Service Group. (groups)', 'Service Group. (groups)', 'Service Group (groups)', 
@@ -1116,6 +1209,7 @@ def load_606_new_orders_detail_data(prev_year, month_num, service_group_mapping_
         poc_sub_region_col = find_column(df, ['POC Sub Region.', 'POC Sub Region', 'POC Sub-Region', 
                                              'poc_sub_region', 'poc sub region'])
         
+        # Rename columns to standard names
         rename_map = {}
         if cou_col and cou_col != 'COU':
             rename_map[cou_col] = 'COU'
@@ -1129,15 +1223,19 @@ def load_606_new_orders_detail_data(prev_year, month_num, service_group_mapping_
         if rename_map:
             df = df.rename(columns=rename_map)
         
+        # Remove duplicate columns
         df = df.loc[:, ~df.columns.duplicated()]
         
+        # Ensure all required dimension columns exist
         dim_cols = ['Recognition_Group', 'COU', 'COU Sub Unit', 'Service Group', 'POC Sub-Region']
         for col in dim_cols:
             if col not in df.columns:
                 df[col] = None if col != 'Service Group' else ''
         
+        # Add Service Group mapping if provided
         if service_group_mapping_df is not None:
-            service_line_code_col = find_column(df, ['Service_Line_Code', 'service_line_code', 'Service Line Code',
+            # Find Service_Line_Code column in df
+            service_line_code_col = find_column(df, ['Service_Line_Code', 'service_line_code', 'Service Line Code', 
                                                      'service line code', 'gl_service_code'])
             if service_line_code_col:
                 df = add_service_group_column(df, service_group_mapping_df, source_column_name=service_line_code_col)
@@ -1167,6 +1265,8 @@ def resolve_data_file(filename):
     for path in candidates:
         if os.path.exists(path):
             return path
+
+    # Default to script_dir/data even if not found; the caller will error clearly
     return os.path.join(script_dir, 'data', filename)
 
 
@@ -1174,17 +1274,21 @@ def to_python_float(value):
     if value is None:
         return 0.0
 
+    # Handle openpyxl Cell objects
     if hasattr(value, 'value'):
         value = value.value
         if value is None:
             return 0.0
 
+    # Handle pandas/numpy types
     try:
+        # First try direct float conversion
         result = float(value)
         return result
     except (ValueError, TypeError):
         pass
 
+    # Try pd.to_numeric as fallback
     try:
         result = pd.to_numeric(value, errors='coerce')
         if pd.isna(result):
@@ -1195,6 +1299,7 @@ def to_python_float(value):
 
 
 def find_column(df, keywords):
+    """Automatically find column name based on keywords"""
     for col in df.columns:
         if any(kw.lower() in col.lower() for kw in keywords):
             return col
@@ -1205,6 +1310,7 @@ def load_lookup_tables():
     service_group_mapping_df = None
     region_mapping_df = None
     
+    # Load w_gbl_service_group_mappping_s table
     service_group_file = resolve_data_file('w_gbl_service_group_mappping_s.xlsx')
     if service_group_file and os.path.exists(service_group_file):
         try:
@@ -1215,6 +1321,7 @@ def load_lookup_tables():
     else:
         print("[WARNING] Service Group mapping table not found (w_gbl_service_group_mappping_s.xlsx)")
     
+    # Load w_gbl_region_map table
     region_map_file = resolve_data_file('w_gbl_region_map.xlsx')
     if region_map_file and os.path.exists(region_map_file):
         try:
@@ -1247,28 +1354,36 @@ def lookup_service_group(service_line_code, service_group_mapping_df):
     if service_group_mapping_df is None or pd.isna(service_line_code) or service_line_code == '':
         return None
     
+    # Convert service_line_code to string for comparison (handle float values like 347.0 -> "347")
     service_line_code_str = str(service_line_code).replace('.0', '').strip() if pd.notna(service_line_code) else ''
     if service_line_code_str == '':
         return None
 
+    # If service_line_code_str is not numeric (like "Recurring", "Non-Recurring"), skip lookup
     try:
+        # Try to convert to number to check if it's numeric
         float(service_line_code_str)
         is_numeric = True
     except ValueError:
+        # It's text (like "Recurring", "Non-Recurring"), don't lookup
         is_numeric = False
     
     if not is_numeric:
+        # Don't lookup text values - they should not be in the mapping table
         return None
     
-    gl_code_col = find_column(service_group_mapping_df, ['gl_service_line_code', 'gl service line code', 'service_line_code',
+    # Find columns - try multiple possible column name variations
+    gl_code_col = find_column(service_group_mapping_df, ['gl_service_line_code', 'gl service line code', 'service_line_code', 
                                                           'gl_service_code', 'gl service code', 'service line code'])
     service_group_col = find_column(service_group_mapping_df, ['service_group', 'service group', 'Service Group'])
     
     if not gl_code_col or not service_group_col:
         return None
     
+    # Convert mapping table column to string for comparison
     gl_code_values = service_group_mapping_df[gl_code_col].astype(str).str.replace('.0', '', regex=False).str.strip()
     
+    # IMPORTANT: Filter mapping table to only numeric codes before matching
     def is_numeric_str(val):
         try:
             float(str(val).strip())
@@ -1280,12 +1395,14 @@ def lookup_service_group(service_line_code, service_group_mapping_df):
     mapping_df_filtered = service_group_mapping_df[numeric_mask].copy()
     gl_code_values_filtered = gl_code_values[numeric_mask]
     
+    # Try exact match first (only on numeric codes)
     matches = mapping_df_filtered[gl_code_values_filtered == service_line_code_str]
     
     if len(matches) > 0:
         result = str(matches.iloc[0][service_group_col]).strip()
         return result
     
+    # Try case-insensitive match
     matches_ci = mapping_df_filtered[gl_code_values_filtered.str.upper() == service_line_code_str.upper()]
     if len(matches_ci) > 0:
         result = str(matches_ci.iloc[0][service_group_col]).strip()
@@ -1315,6 +1432,7 @@ def add_service_group_column(df, service_group_mapping_df, source_column_name=No
             print(f"  [WARNING] Source column '{source_column_name}' not found, trying auto-detect")
             source_col = None
     
+    # Auto-detect source column if not specified or not found
     if not source_col:
         keywords_list = ['service_line_code', 'Service Line Code', 'gl_service_code', 
                         'service_group', 'Service Group.']
@@ -1325,8 +1443,10 @@ def add_service_group_column(df, service_group_mapping_df, source_column_name=No
                 break
     
     if source_col and source_col in df.columns:
+        # Convert to string first (before renaming) to ensure it's text format, not integer
         df[source_col] = df[source_col].astype(str).str.replace('.0', '', regex=False).str.strip()
         
+        # Rename the column to Service_Line_Code
         if source_col != 'Service_Line_Code':
             df = df.rename(columns={source_col: 'Service_Line_Code'})
             print(f"  [OK] Renamed column '{source_col}' to 'Service_Line_Code'")
@@ -1337,11 +1457,13 @@ def add_service_group_column(df, service_group_mapping_df, source_column_name=No
             df['Service_Line_Code'] = ''
             print(f"  [WARNING] Source column not found, Service_Line_Code set to empty")
     
+    # Step 2: Lookup Service Group(code) using Service_Line_Code
     if 'Service_Line_Code' in df.columns:
         df['Service Group(code)'] = df['Service_Line_Code'].apply(
             lambda x: lookup_service_group(x, service_group_mapping_df) if pd.notna(x) and x != '' else None
         )
         
+        # Step 2b: Calculate Service Group. = IF(ISBLANK(Service Group(code)), Service_Line_Code, Service Group(code))
         def determine_service_group(row):
             if pd.notna(row['Service Group(code)']) and row['Service Group(code)'] != '':
                 return str(row['Service Group(code)']).strip()
@@ -1357,6 +1479,7 @@ def add_service_group_column(df, service_group_mapping_df, source_column_name=No
         
         df['Service Group'] = df.apply(determine_service_group, axis=1).astype(str)
         
+        # Clean up temporary column
         if 'Service Group(code)' in df.columns:
             df = df.drop(columns=['Service Group(code)'])
         
@@ -1372,6 +1495,7 @@ def lookup_region_name(subregion_name, region_mapping_df):
     if region_mapping_df is None or pd.isna(subregion_name) or subregion_name == '':
         return None
     
+    # Find columns
     subregion_col = find_column(region_mapping_df, ['subregion_name', 'subregion name', 'subregion', 'poc_sub_region'])
     region_col = find_column(region_mapping_df, ['region_name', 'region name', 'region', 'poc_region'])
     
@@ -1387,15 +1511,18 @@ def lookup_subregion_from_country(country_name, region_mapping_df):
     if region_mapping_df is None or pd.isna(country_name) or country_name == '':
         return None
     
+    # Find columns - try multiple possible column names
     country_col = find_column(region_mapping_df, ['country_name', 'country name', 'country', 'poc_country', 'POC Country'])
     subregion_col = find_column(region_mapping_df, ['subregion_name', 'subregion name', 'subregion', 'poc_sub_region', 'POC Sub-Region', 'POC Sub Region'])
     
     if not country_col or not subregion_col:
+        # Debug: print available columns if lookup fails
         if region_mapping_df is not None and len(region_mapping_df) > 0:
             print(f"  [DEBUG] Region mapping table columns: {list(region_mapping_df.columns)}")
             print(f"  [DEBUG] Looking for country_col: {country_col}, subregion_col: {subregion_col}")
         return None
     
+    # Convert to string for comparison (case-insensitive, strip whitespace)
     country_name_str = str(country_name).strip().upper()
     country_values = region_mapping_df[country_col].astype(str).str.strip().str.upper()
     matches = region_mapping_df[country_values == country_name_str]
@@ -1413,26 +1540,36 @@ def add_recognition_group_column(df, source_col_name, source_type='woh_group'):
             df['Recognition_Group'] = None
         return df
     
+    # Convert to string and handle NaN
     source_values = df[source_col_name].astype(str).str.strip()
     
+    # Define NonO2Re patterns
     nono2re_patterns = ['FLEX', 'Net New Order-NonO2Re', 'NonO2RE-Work On Hand', 'NonO2RE', 'Non-O2Re']
     
-    o2re_patterns = ['Certification Testing', 'Non-Certification Testing and Services',
+    # Define O2Re patterns
+    o2re_patterns = ['Certification Testing', 'Non-Certification Testing and Services', 
                      'Net New Orders-O2Re', 'O2RE-Work On Hand', 'O2RE', 'O2Re New Orders']
     
+    # Initialize Recognition_Group column with matching index
     recognition_group = pd.Series('', index=df.index, dtype=str)
     
+    # Check for NonO2Re patterns (case-insensitive)
     for pattern in nono2re_patterns:
         mask = source_values.str.contains(pattern, case=False, na=False, regex=False)
         recognition_group.loc[mask] = 'NonO2Re'
-
+    
+    # Check for O2Re patterns (case-insensitive)
     for pattern in o2re_patterns:
         mask = source_values.str.contains(pattern, case=False, na=False, regex=False)
         recognition_group.loc[mask] = 'O2Re'
-
+    
+    # Handle special cases where NonO2RE might be matched by O2RE pattern
+    # Ensure NonO2RE takes precedence
     nono2re_mask = source_values.str.contains('NonO2RE', case=False, na=False, regex=False)
     recognition_group.loc[nono2re_mask] = 'NonO2Re'
-
+    
+    # For values that don't match any pattern, try to infer from context
+    # If still empty, set based on whether it contains "O2RE" (but not "NonO2RE")
     empty_mask = recognition_group == ''
     o2re_only_mask = source_values.str.contains('O2RE', case=False, na=False, regex=False) & ~nono2re_mask
     recognition_group.loc[empty_mask & o2re_only_mask] = 'O2Re'
@@ -1449,17 +1586,25 @@ def calculate_detailed_forecast(month, year, month_num, prev_year,
                                 booked_accrual_same_month=0.0,
                                 service_group_mapping_df=None, region_mapping_df=None):
 
+    # Common dimension columns for grouping (without Fiscal Year/Month)
     dim_cols = ['Recognition_Group', 'COU', 'COU Sub Unit', 'Service Group', 'POC Sub-Region']
-
+    
+    # Step 1: Prepare each data source with standardized columns
+    # Then UNION all sources and group by dimensions
+    
+    # 1.1 Prepare LM Work On Hand data (Source: "LM Work On Hand")
+    # lm_woh_prepared = None
     if lm_woh_detail_df is not None and len(lm_woh_detail_df) > 0:
         base_df = lm_woh_detail_df.copy()
         
+        # Check if columns already exist with target names
         has_fiscal_month = 'Fiscal Month' in base_df.columns
         has_cou = 'COU' in base_df.columns
         has_cou_sub_unit = 'COU Sub Unit' in base_df.columns
         has_poc_sub_region = 'POC Sub-Region' in base_df.columns
         has_service_group = 'Service Group' in base_df.columns
         
+        # Find source columns only if target columns don't exist
         cutoff_month_col = None if has_fiscal_month else find_column(base_df, ['Cut off Month', 'Cutoff Month', 'cutoff_month', 'cutoff month'])
         cou_col = None if has_cou else find_column(base_df, ['COU.', 'COU', 'cou'])
         sub_unit_col = None if has_cou_sub_unit else find_column(base_df, ['Sub Unit', 'sub_unit', 'sub unit'])
@@ -1468,6 +1613,7 @@ def calculate_detailed_forecast(month, year, month_num, prev_year,
         amount_col = find_column(base_df, ['Order Subtoal@CY budget Rate', 'Order Subtotal@CY budget Rate', 
                                                    'LM_Work_Hand_Balance', 'amount', 'order subtotal budget rate'])
         
+        # Rename columns to standard names (only if target doesn't exist)
         rename_map = {}
         if cutoff_month_col and cutoff_month_col != 'Fiscal Month':
             rename_map[cutoff_month_col] = 'Fiscal Month'
@@ -1480,43 +1626,54 @@ def calculate_detailed_forecast(month, year, month_num, prev_year,
         if service_group_col and service_group_col != 'Service Group':
             rename_map[service_group_col] = 'Service Group'
         
+        # Only rename if there are columns to rename
         if rename_map:
             base_df = base_df.rename(columns=rename_map)
         
+        # Remove duplicate columns (keep first occurrence) to avoid groupby errors
         base_df = base_df.loc[:, ~base_df.columns.duplicated()]
         
+        # Ensure required columns exist
         if 'LM_Work_Hand_Balance' not in base_df.columns:
             if amount_col and amount_col in base_df.columns:
                 base_df['LM_Work_Hand_Balance'] = pd.to_numeric(base_df[amount_col], errors='coerce').fillna(0)
             else:
                 base_df['LM_Work_Hand_Balance'] = 0
         
+        # Add Fiscal Year (update to current year)
         base_df['Fiscal Year'] = year
         
-        required_cols = ['Recognition_Group', 'Fiscal Year', 'Fiscal Month', 'COU', 'COU Sub Unit',
+        # Ensure all required columns exist (fill missing with None or 0)
+        required_cols = ['Recognition_Group', 'Fiscal Year', 'Fiscal Month', 'COU', 'COU Sub Unit', 
                         'Service Group', 'POC Sub-Region', 'LM_Work_Hand_Balance']
         for col in required_cols:
             if col not in base_df.columns:
                 base_df[col] = None if col != 'LM_Work_Hand_Balance' else 0
         
+        # Ensure LM_Work_Hand_Balance column exists (double check)
         if 'LM_Work_Hand_Balance' not in base_df.columns:
             if amount_col and amount_col in base_df.columns:
                 base_df['LM_Work_Hand_Balance'] = pd.to_numeric(base_df[amount_col], errors='coerce').fillna(0)
             else:
                 base_df['LM_Work_Hand_Balance'] = 0
         
-        group_cols = ['Recognition_Group', 'Fiscal Year', 'Fiscal Month', 'COU', 'COU Sub Unit',
+        # Group by dimensions
+        group_cols = ['Recognition_Group', 'Fiscal Year', 'Fiscal Month', 'COU', 'COU Sub Unit', 
                      'Service Group', 'POC Sub-Region']
+        # Remove columns that don't exist and ensure no duplicates
         group_cols = [col for col in group_cols if col in base_df.columns]
-        group_cols = list(dict.fromkeys(group_cols))
+        group_cols = list(dict.fromkeys(group_cols))  # Remove duplicates while preserving order
         
+        # Ensure we have at least Recognition_Group for grouping
         if 'Recognition_Group' not in group_cols and 'Recognition_Group' in base_df.columns:
             group_cols.insert(0, 'Recognition_Group')
         
+        # Ensure all dimension columns exist
         for col in dim_cols:
             if col not in base_df.columns:
                 base_df[col] = None if col != 'Service Group' else ''
         
+        # Prepare LM WOH data with standardized columns (keep all rows, don't group yet)
         if all(col in base_df.columns for col in dim_cols) and 'LM_Work_Hand_Balance' in base_df.columns:
             lm_woh_prepared = base_df[dim_cols + ['LM_Work_Hand_Balance']].copy()
             lm_woh_prepared['Source'] = 'LM Work On Hand'
@@ -1532,14 +1689,17 @@ def calculate_detailed_forecast(month, year, month_num, prev_year,
             lm_woh_prepared = None
     else:
         lm_woh_prepared = None
-
+    
+    # 2. Prepare Orders data for this month
+    # orders_filtered = None
     if df_orders is not None and order_year_col and order_month_col and order_amount_col:
         month_series = pd.to_numeric(df_orders[order_month_col], errors='coerce')
         orders_filtered = df_orders[
             (pd.to_numeric(df_orders[order_year_col], errors='coerce') == prev_year) &
             (month_series == month_num)
         ].copy()
-
+        
+        # Apply business filters
         service_group_col_ord = find_column(orders_filtered, ['service group'])
         billing_group_col = find_column(orders_filtered, ['billing type (groups)', 'billing type'])
         if service_group_col_ord:
@@ -1572,12 +1732,15 @@ def calculate_detailed_forecast(month, year, month_num, prev_year,
             
             if orders_rename_map:
                 orders_filtered = orders_filtered.rename(columns=orders_rename_map)
-
+            
+            # IMPORTANT: Preserve Service Group values before removing duplicates
+            # If Service Group column exists with non-empty values, save them to prevent loss
             service_group_backup = None
             service_group_has_values = False
             if 'Service Group' in orders_filtered.columns:
                 non_empty_before = orders_filtered['Service Group'].astype(str).str.strip().ne('').sum()
                 if non_empty_before > 0:
+                    # Backup Service Group values before removing duplicates
                     service_group_backup = orders_filtered['Service Group'].copy()
                     service_group_has_values = True
                     print(f"  [DEBUG] Backed up Service Group with {non_empty_before} non-empty values before removing duplicates")
@@ -1586,23 +1749,29 @@ def calculate_detailed_forecast(month, year, month_num, prev_year,
             orders_filtered = orders_filtered.loc[:, ~orders_filtered.columns.duplicated()]
 
             if service_group_backup is not None and service_group_has_values:
+                # Restore backed up Service Group values (even if column was removed during duplicate removal)
                 orders_filtered['Service Group'] = service_group_backup
                 non_empty_after = orders_filtered['Service Group'].astype(str).str.strip().ne('').sum()
                 print(f"  [DEBUG] Restored Service Group with {non_empty_after} non-empty values")
             elif 'Service Group' in orders_filtered.columns:
+                # Check if Service Group has any non-empty values
                 non_empty_count = orders_filtered['Service Group'].astype(str).str.strip().ne('').sum()
                 if non_empty_count > 0:
                     print(f"  [DEBUG] Orders Service Group: Keeping {non_empty_count} non-empty values out of {len(orders_filtered)} rows")
+                    # DO NOT overwrite - keep existing values
                 else:
                     print(f"  [WARNING] Orders Service Group: Column exists but all values are empty - this may cause matching issues!")
             else:
+                # Only create empty Service Group column if it doesn't exist AND we didn't have a backup
                 if service_group_backup is None:
                     orders_filtered['Service Group'] = ''
                     print(f"  [DEBUG] Orders Service Group: Column doesn't exist, created empty column")
                 else:
+                    # Restore from backup even if column was removed
                     orders_filtered['Service Group'] = service_group_backup
                     print(f"  [DEBUG] Restored Service Group from backup after duplicate removal")
             
+            # Calculate New Order Forecast (1.05 multiplier) - keep row-level
             orders_filtered['New_Order_Fcst'] = pd.to_numeric(
                 orders_filtered[order_amount_col], errors='coerce').fillna(0) * 1.05
 
@@ -1613,6 +1782,7 @@ def calculate_detailed_forecast(month, year, month_num, prev_year,
                     else:
                         orders_filtered[col] = None
             
+            # Prepare Orders data with standardized columns (keep all rows)
             if all(col in orders_filtered.columns for col in dim_cols) and 'New_Order_Fcst' in orders_filtered.columns:
                 orders_prepared = orders_filtered[dim_cols + ['New_Order_Fcst']].copy()
                 orders_prepared['Source'] = 'Order Fcst'
@@ -1629,23 +1799,31 @@ def calculate_detailed_forecast(month, year, month_num, prev_year,
             orders_prepared = None
     else:
         orders_prepared = None
-
+    
+    # 1.3 Calculate TAT rates for each LM WOH row using new TAT calculation logic
+    # For detailed forecast, we calculate TAT (Cons) for each row and store it
     o2re_rate_prepared = None
     nono2re_rate_prepared = None
     
     if lm_woh_detail_df is not None and len(lm_woh_detail_df) > 0:
+        # Filter TAT data by Forecast Year and Month (same as merge_tat_data_and_calculate_rates)
+        # Must use filtered data to get correct AvgTATRate for this forecast month
         df_tat_region_f, df_tat_table_f = filter_tat_dfs_for_forecast(df_tat_region, df_tat_table, year, month_num)
         tat_region_for_lookup = df_tat_region_f if (df_tat_region_f is not None and len(df_tat_region_f) > 0) else pd.DataFrame()
         tat_table_for_lookup = df_tat_table_f if (df_tat_table_f is not None and len(df_tat_table_f) > 0) else pd.DataFrame()
-
+        
+        # Calculate TAT (Cons) for each LM WOH row
         lm_woh_with_tat = lm_woh_detail_df.copy()
-
+        
+        # Get balance column
         balance_col = find_column(lm_woh_with_tat, ['Order Subtoal@CY budget Rate', 'Order Subtotal@CY budget Rate', 
                                                      'LM_Work_Hand_Balance', 'amount'])
         
         if balance_col:
+            # Calculate TAT (Cons) for each row
             tat_cons_list = []
             for idx, row in lm_woh_with_tat.iterrows():
+                # Add forecast month to row for TAT calculation
                 fcst_month_col = find_column(lm_woh_with_tat, ['Fcst Month.', 'Fiscal Month', 'Month', 'Cutoff Month'])
                 if fcst_month_col:
                     row['Fcst Month.'] = row.get(fcst_month_col, month_num)
@@ -1656,17 +1834,22 @@ def calculate_detailed_forecast(month, year, month_num, prev_year,
                 tat_cons_list.append(tat_cons)
             
             lm_woh_with_tat['TAT_Cons'] = tat_cons_list
-
+            
+            # Calculate Rev fcst-tat = LM W0H Balance * TAT (Cons)
             balance_values = pd.to_numeric(lm_woh_with_tat[balance_col], errors='coerce').fillna(0)
             lm_woh_with_tat['Rev_fcst_tat'] = balance_values * pd.to_numeric(lm_woh_with_tat['TAT_Cons'], errors='coerce').fillna(0)
             
+            # Split by Recognition_Group (O2RE vs NonO2RE)
             recognition_group_col = find_column(lm_woh_with_tat, ['Recognition_Group', 'WOH Group', 'woh_group'])
             
             if recognition_group_col:
                 o2re_mask = lm_woh_with_tat[recognition_group_col].astype(str).str.contains('O2RE', case=False, na=False) & \
                            ~lm_woh_with_tat[recognition_group_col].astype(str).str.contains('NonO2RE', case=False, na=False)
                 nono2re_mask = lm_woh_with_tat[recognition_group_col].astype(str).str.contains('NonO2RE', case=False, na=False)
-
+                
+                # Prepare O2RE TAT Rate data
+                # According to DAX: TAT (Cons) = IF(ISBLANK(TAT Rate(Region)), TAT Rate(subregion), TAT Rate(Region))
+                # Store TAT_Cons as Amount with Amount_Type='O2Re TAT' so it gets stored in result_df['O2Re_TAT_Rate']
                 if o2re_mask.any():
                     o2re_df = lm_woh_with_tat[o2re_mask].copy()
                     if all(col in o2re_df.columns for col in dim_cols):
@@ -1677,7 +1860,9 @@ def calculate_detailed_forecast(month, year, month_num, prev_year,
                         o2re_rate_prepared['Amount'] = pd.to_numeric(o2re_rate_prepared['TAT_Cons'], errors='coerce').fillna(0)
                         o2re_rate_prepared['O2Re_TAT_Rate'] = o2re_rate_prepared['TAT_Cons']  # Keep TAT_Cons for reference
                 
-
+                # Prepare NonO2RE TAT Rate data
+                # According to DAX: TAT (Cons) = IF(ISBLANK(TAT Rate(Region)), TAT Rate(subregion), TAT Rate(Region))
+                # Store TAT_Cons as Amount with Amount_Type='NonO2Re TAT' so it gets stored in result_df['NonO2RE_TAT_Rate']
                 if nono2re_mask.any():
                     nono2re_df = lm_woh_with_tat[nono2re_mask].copy()
                     if all(col in nono2re_df.columns for col in dim_cols):
@@ -1688,33 +1873,41 @@ def calculate_detailed_forecast(month, year, month_num, prev_year,
                         nono2re_rate_prepared['Amount'] = pd.to_numeric(nono2re_rate_prepared['TAT_Cons'], errors='coerce').fillna(0)
                         nono2re_rate_prepared['NonO2RE_TAT_Rate'] = nono2re_rate_prepared['TAT_Cons']  # Keep TAT_Cons for reference
     
+    # 1.5 Prepare Booked Closed data (Source: "Booked closed-same month")
     booked_closed_prepared = None
     if booked_closed_detail_df is not None and len(booked_closed_detail_df) > 0:
+        # Remove duplicate columns first
         booked_closed_detail_df = booked_closed_detail_df.loc[:, ~booked_closed_detail_df.columns.duplicated()]
         
+        # Ensure required columns exist
         for col in dim_cols:
             if col not in booked_closed_detail_df.columns:
                 booked_closed_detail_df[col] = None if col != 'Service Group' else ''
         
         if 'Booked_Closed' in booked_closed_detail_df.columns:
+            # Prepare Booked Closed data with standardized columns (keep all rows)
             booked_closed_prepared = booked_closed_detail_df[dim_cols + ['Booked_Closed']].copy()
             booked_closed_prepared['Source'] = 'Booked closed-same month'
             booked_closed_prepared['Amount_Type'] = 'Booked closed same month'
             booked_closed_prepared['Amount'] = booked_closed_prepared['Booked_Closed']
     
+    # 1.6 Prepare 606 new orders data (Source: "606 new orders")
     df_606_new_orders_prepared = None
     df_606_new_orders_detail = load_606_new_orders_detail_data(prev_year, month_num, service_group_mapping_df)
     if df_606_new_orders_detail is not None and len(df_606_new_orders_detail) > 0:
+        # Ensure all dimension columns exist
         for col in dim_cols:
             if col not in df_606_new_orders_detail.columns:
                 df_606_new_orders_detail[col] = None if col != 'Service Group' else ''
-
-        amount_col_606 = find_column(df_606_new_orders_detail, ['606 Rev accrual(final) bud Rate',
+        
+        # Find amount column (606 Rev accrual(final) bud Rate)
+        amount_col_606 = find_column(df_606_new_orders_detail, ['606 Rev accrual(final) bud Rate', 
                                                                  '606 Rev accrual(final) bud rate',
                                                                  '606 rev accrual final bud rate', 
                                                                  'amount', 'budget rate'])
         
         if amount_col_606 and amount_col_606 in df_606_new_orders_detail.columns:
+            # Prepare 606 new orders data with standardized columns (keep all rows)
             df_606_new_orders_prepared = df_606_new_orders_detail[dim_cols].copy()
             df_606_new_orders_prepared['Booked_Accrual_Same_Month'] = pd.to_numeric(
                 df_606_new_orders_detail[amount_col_606], errors='coerce').fillna(0)
@@ -1725,7 +1918,8 @@ def calculate_detailed_forecast(month, year, month_num, prev_year,
             print("  [WARNING] Cannot find amount column in 606 new orders data")
             df_606_new_orders_prepared = None
     
-
+    # Step 2: UNION all data sources (similar to Power BI UNION)
+    # Prepare each data source with common columns: dim_cols + Amount + Source + Amount_Type
     union_cols = dim_cols + ['Amount', 'Source', 'Amount_Type']
     
     all_union_data = []
@@ -1759,13 +1953,16 @@ def calculate_detailed_forecast(month, year, month_num, prev_year,
     if df_606_new_orders_prepared is not None and len(df_606_new_orders_prepared) > 0:
         df_606_new_orders_union = df_606_new_orders_prepared[union_cols].copy()
         all_union_data.append(df_606_new_orders_union)
-
+    
+    # Step 3: UNION all data sources
     if all_union_data:
         combined_data = pd.concat(all_union_data, ignore_index=True)
     else:
         # Create empty DataFrame if no data
         combined_data = pd.DataFrame(columns=union_cols)
-
+    
+    # Step 4: Group by dimensions and aggregate
+    # Group by dim_cols + Source + Amount_Type, then sum Amount
     group_by_cols = dim_cols + ['Source', 'Amount_Type']
     group_by_cols = [col for col in group_by_cols if col in combined_data.columns]
     
@@ -1782,9 +1979,11 @@ def calculate_detailed_forecast(month, year, month_num, prev_year,
     else:
         grouped_data = pd.DataFrame(columns=group_by_cols + ['Amount'])
     
+    # Step 5: Get all unique dimension combinations from all data sources
     all_unique_dims = []
     
-    for df_name, df in [('lm_woh_prepared', lm_woh_prepared),
+    # Collect unique dimensions from each data source
+    for df_name, df in [('lm_woh_prepared', lm_woh_prepared), 
                         ('orders_prepared', orders_prepared), 
                         ('o2re_rate_prepared', o2re_rate_prepared), 
                         ('nono2re_rate_prepared', nono2re_rate_prepared), 
@@ -1818,6 +2017,7 @@ def calculate_detailed_forecast(month, year, month_num, prev_year,
         unique_dims = pd.DataFrame(columns=dim_cols)
         print(f"  [DEBUG] No unique_dims found, creating empty DataFrame")
     
+    # IMPORTANT: Also add dimensions from grouped_data to ensure all combinations are included
     if len(grouped_data) > 0:
         grouped_dims = grouped_data[dim_cols].drop_duplicates()
         if len(unique_dims) > 0:
@@ -1828,6 +2028,7 @@ def calculate_detailed_forecast(month, year, month_num, prev_year,
             unique_dims = grouped_dims
             print(f"  [DEBUG] Using dimensions from grouped_data: {len(unique_dims)} rows")
     
+    # Initialize results DataFrame with all unique dimensions
     result_df = unique_dims.copy()
     
     # Debug: Print data preparation status
@@ -1858,11 +2059,13 @@ def calculate_detailed_forecast(month, year, month_num, prev_year,
             
             # Process rates: group by dimensions and calculate average
             if len(rates_data) > 0:
+                # Filter out None/NaN from dim_cols for grouping
                 valid_dim_cols = [col for col in dim_cols if col in rates_data.columns]
                 if len(valid_dim_cols) > 0:
                     rates_grouped = rates_data.groupby(valid_dim_cols + ['Amount_Type'], dropna=False)['Amount'].mean().reset_index()
                     
                     for _, row in rates_grouped.iterrows():
+                        # Find matching row in result_df using all dimension columns
                         mask = pd.Series(True, index=result_df.index)
                         for col in dim_cols:
                             if col in row and col in result_df.columns:
@@ -1887,6 +2090,7 @@ def calculate_detailed_forecast(month, year, month_num, prev_year,
                             elif amount_type == 'NonO2Re TAT':
                                 result_df.at[idx, 'NonO2RE_TAT_Rate'] = amount
             
+            # Process other metrics: sum by dimensions
             if len(other_data) > 0:
                 valid_dim_cols = [col for col in dim_cols if col in other_data.columns]
                 if len(valid_dim_cols) > 0:
@@ -1895,13 +2099,17 @@ def calculate_detailed_forecast(month, year, month_num, prev_year,
                     total_amount_by_type = {}
                     
                     for _, row in other_data.iterrows():
+                        # Find matching row in result_df
                         mask = pd.Series(True, index=result_df.index)
                         for col in dim_cols:
                             if col in row and col in result_df.columns:
+                                # Normalize both values: None/NaN -> '', then strip
                                 val1_series = result_df[col].fillna('').astype(str).str.strip()
+                                # Replace 'nan' string with empty string
                                 val1_series = val1_series.replace('nan', '').replace('NaN', '').replace('None', '')
                                 
                                 val2 = str(row[col]).strip() if pd.notna(row[col]) and str(row[col]).strip() != '' else ''
+                                # Also handle 'nan' string (from str(None))
                                 val2 = '' if val2 == '' or val2.lower() == 'nan' or val2.lower() == 'none' else val2
                                 
                                 mask = mask & (val1_series == val2)
@@ -1909,6 +2117,7 @@ def calculate_detailed_forecast(month, year, month_num, prev_year,
                         amount_type = str(row.get('Amount_Type', '')).strip()
                         amount = float(row.get('Amount', 0))
                         
+                        # Track total amounts by type for debugging
                         if amount_type not in total_amount_by_type:
                             total_amount_by_type[amount_type] = 0
                         total_amount_by_type[amount_type] += amount
@@ -1928,15 +2137,18 @@ def calculate_detailed_forecast(month, year, month_num, prev_year,
                             matched_count += 1
                         else:
                             unmatched_count += 1
+                            # Debug: Print why no match found (only for first few unmatched rows)
                             if unmatched_count <= 5:
                                 print(f"  [DEBUG] No match found for row {unmatched_count}: Amount_Type={amount_type}, Amount={amount:,.2f}")
                                 print(f"    Row dimensions from other_data: {[(col, repr(str(row.get(col, ''))[:50])) for col in dim_cols if col in row]}")
                                 if len(result_df) > 0:
+                                    # Check if any row in result_df has matching dimensions (except Service Group)
                                     print(f"    Checking first 3 rows in result_df:")
                                     for i in range(min(3, len(result_df))):
                                         result_row = result_df.iloc[i]
                                         print(f"      Row {i}: {[(col, repr(str(result_row.get(col, ''))[:50])) for col in dim_cols if col in result_df.columns]}")
                                     
+                                    # Try to find partial matches
                                     partial_match_cols = []
                                     for col in dim_cols:
                                         if col in row and col in result_df.columns:
@@ -1988,7 +2200,9 @@ def calculate_detailed_forecast(month, year, month_num, prev_year,
         result_df = pd.DataFrame(columns=dim_cols + ['LM_Work_Hand_Balance', 'New_Order_Fcst', 
                                                       'O2Re_TAT_Rate', 'NonO2RE_TAT_Rate', 'Booked_Closed',
                                                       'Booked_Accrual_Same_Month'])
-
+    
+    # Step 6: Calculate CM_Work_Hand_Balance and Revenue_Forecast for each row
+    # Debug: Print values before Step 6 (rates use mean of non-zero values, not sum)
     _o2re_rates = result_df['O2Re_TAT_Rate'][result_df['O2Re_TAT_Rate'] > 0]
     _nono2re_rates = result_df['NonO2RE_TAT_Rate'][result_df['NonO2RE_TAT_Rate'] > 0]
     _o2re_avg = _o2re_rates.mean() if len(_o2re_rates) > 0 else 0
@@ -2005,6 +2219,7 @@ def calculate_detailed_forecast(month, year, month_num, prev_year,
     result_df['CM_Work_Hand_Balance'] = 0.0
     result_df['Revenue_Forecast'] = 0.0
     
+    # First pass: Calculate revenue forecast without booked_accrual_same_month
     for idx, row in result_df.iterrows():
         # Get previous month balance for this group
         lookup_key_values = []
@@ -2034,7 +2249,11 @@ def calculate_detailed_forecast(month, year, month_num, prev_year,
         
         # Get booked_accrual_same_month for this row (from UNION data)
         booked_accrual_row = float(row.get('Booked_Accrual_Same_Month', 0))
-
+        
+        # Calculate revenue forecast based on Recognition_Group
+        # According to DAX logic:
+        # Rev fcst-tat = LM W0H Balance * TAT Rate (Cons)
+        # Revenue Forecast(om) = Rev fcst-tat + Booked closed same month + Booked accrual same month
         recognition_group = str(row.get('Recognition_Group', '')).strip()
         if recognition_group == 'O2Re':
             # Use TAT (Cons) from o2re_rate_prepared if available, otherwise use 0
@@ -2062,6 +2281,7 @@ def calculate_detailed_forecast(month, year, month_num, prev_year,
         
         result_df.at[idx, 'Revenue_Forecast'] = revenue_forecast
     
+    # Third pass: Calculate CM_Work_Hand_Balance
     for idx, row in result_df.iterrows():
         prev_balance = row.get('LM_Work_Hand_Balance', 0)
         lookup_key_values = []
@@ -2114,6 +2334,7 @@ def calculate_detailed_forecast(month, year, month_num, prev_year,
     
     result_df = result_df[output_cols].copy()
     
+    # Debug: Print values after selecting columns but before rounding (rates use mean)
     _o2re_avg2 = result_df['O2Re_TAT_Rate'][result_df['O2Re_TAT_Rate'] > 0].mean() if (result_df['O2Re_TAT_Rate'] > 0).any() else 0
     _nono2re_avg2 = result_df['NonO2RE_TAT_Rate'][result_df['NonO2RE_TAT_Rate'] > 0].mean() if (result_df['NonO2RE_TAT_Rate'] > 0).any() else 0
     print(f"  [DEBUG] After selecting output_cols - result_df totals:")
@@ -2125,6 +2346,7 @@ def calculate_detailed_forecast(month, year, month_num, prev_year,
     print(f"    - Booked_Accrual_Same_Month: {result_df['Booked_Accrual_Same_Month'].sum():,.2f}")
     print(f"    - Sample row 0 values: LM={result_df.iloc[0]['LM_Work_Hand_Balance']:.2f}, Orders={result_df.iloc[0]['New_Order_Fcst']:.2f}, BC={result_df.iloc[0]['Booked_Closed']:.2f}")
     
+    # Round numeric columns (rates use 4 decimals to preserve e.g. 13.62%)
     rate_cols = ['O2Re_TAT_Rate', 'NonO2RE_TAT_Rate']
     other_numeric_cols = ['LM_Work_Hand_Balance', 'CM_Work_Hand_Balance', 'New_Order_Fcst', 
                           'Booked_Closed', 'Booked_Accrual_Same_Month', 'Revenue_Forecast']
@@ -2135,6 +2357,7 @@ def calculate_detailed_forecast(month, year, month_num, prev_year,
         if col in result_df.columns:
             result_df[col] = pd.to_numeric(result_df[col], errors='coerce').fillna(0).round(2)
     
+    # Debug: Print values after rounding (rates use mean)
     _o2re_avg3 = result_df['O2Re_TAT_Rate'][result_df['O2Re_TAT_Rate'] > 0].mean() if (result_df['O2Re_TAT_Rate'] > 0).any() else 0
     _nono2re_avg3 = result_df['NonO2RE_TAT_Rate'][result_df['NonO2RE_TAT_Rate'] > 0].mean() if (result_df['NonO2RE_TAT_Rate'] > 0).any() else 0
     print(f"  [DEBUG] After rounding - result_df totals:")
@@ -2310,19 +2533,23 @@ def main():
         print("  3. All Excel files are closed")
         return
 
+    # Display data structure
     print_column_info(df_orders, "Net New Orders")
     if df_tat_region is not None:
         print_column_info(df_tat_region, "TAT Rate Region")
     if df_tat_table is not None:
         print_column_info(df_tat_table, "TAT Rate Table")
 
+    # Auto-detect column names for orders
     order_year_col = find_column(df_orders, ['year'])
     order_month_col = find_column(df_orders, ['month'])
+    # Prefer exact column if present, otherwise fallback to keyword search
     if 'Annualized_Value_USD_Budget_Ex' in df_orders.columns:
         order_amount_col = 'Annualized_Value_USD_Budget_Ex'
     else:
         order_amount_col = find_column(df_orders, ['annualized_value_usd_budget_ex', 'annualized', 'budget', 'amount'])
 
+    # Add Recognition_Group column to orders data
     if df_orders is not None:
         o2re_orders_group_col = find_column(df_orders, ['O2Re orders Group', 'o2re orders group', 'o2re_orders_group'])
         if o2re_orders_group_col:
@@ -2336,6 +2563,7 @@ def main():
     if not order_year_col or not order_month_col or not order_amount_col:
         print("\n[WARNING] Cannot identify orders data columns, please check file or specify column names manually")
 
+    # Load booked closed data
     booked_closed_result = load_booked_closed_data(return_detail=DETAIL_OUTPUT_MODE, service_group_mapping_df=service_group_mapping_df)
     if isinstance(booked_closed_result, tuple) and len(booked_closed_result) == 2:
         booked_closed_data, booked_closed_detail_dict = booked_closed_result
@@ -2429,6 +2657,7 @@ def main():
             else:
                 orders_filtered = df_orders.copy() if DETAIL_OUTPUT_MODE else df_orders
 
+            # DETAIL_OUTPUT_MODE: Additional processing for pipeline mode
             if DETAIL_OUTPUT_MODE:
                 # Ensure Year and Month columns are treated as categorical/string for consistency
                 if order_year_col and order_year_col in orders_filtered.columns:
@@ -2436,6 +2665,7 @@ def main():
                 if order_month_col and order_month_col in orders_filtered.columns:
                     orders_filtered[order_month_col] = orders_filtered[order_month_col].astype(str).str.replace('.0', '', regex=False).str.strip()
 
+            # Apply business filters if the columns exist to better match Power BI
             service_group_col = find_column(orders_filtered, ['service group'])
             billing_group_col = find_column(orders_filtered, ['billing type (groups)', 'billing type'])
             if service_group_col:
@@ -2445,10 +2675,12 @@ def main():
                 orders_filtered = orders_filtered[orders_filtered[billing_group_col].astype(str).str.upper() == 'OM']
 
             if order_amount_col:
+                # Coerce to numeric to avoid text/locale issues, then sum
                 amount_series = pd.to_numeric(orders_filtered[order_amount_col], errors='coerce').fillna(0)
                 base_sum = to_python_float(amount_series.sum())
                 new_order_fcst = to_python_float(base_sum * 1.05)
 
+                # Additional group-by on O2Re orders Group
                 group_col = find_column(orders_filtered, ['o2re orders group', 'o2re'])
                 if group_col:
                     o2re_series = orders_filtered[group_col].astype(str)
@@ -2470,6 +2702,7 @@ def main():
                     new_order_fcst_NonO2Re = 0
                     new_order_fcst_O2Re = 0
 
+                # Diagnostics to reconcile with Power BI if needed
                 try:
                     print(
                         f"  Orders filter -> prev_year={prev_year}, month={month_num}, rows={len(orders_filtered)}, "
@@ -2484,6 +2717,8 @@ def main():
             new_order_fcst = 0
 
         # 2a. Calculate turnover_rate (O2RE) and non_o2re_turnover_rate (NonO2RE)
+        # By merging df_tat_region and df_tat_table data matched with lm_woh_detail_df
+        # Then calculating average of Avg Rate ALL by Type
         try:
             if lm_woh_detail_df is not None and len(lm_woh_detail_df) > 0:
                 # Convert Month and Fiscal Month columns to string if they exist
@@ -2496,6 +2731,7 @@ def main():
                 if fiscal_month_col:
                     lm_woh_detail_df[fiscal_month_col] = lm_woh_detail_df[fiscal_month_col].astype(str).str.replace('.0', '', regex=False).str.replace('.00000', '', regex=False).str.strip()
                 
+                # Calculate turnover rates using simple average (like PowerBI)
                 turnover_rate, non_o2re_turnover_rate = merge_tat_data_and_calculate_rates(
                     lm_woh_detail_df, df_tat_region, df_tat_table, year, month_num,
                     region_mapping_df=region_mapping_df
@@ -2547,25 +2783,41 @@ def main():
         # 5. Update balance using simplified formula: Balance = Balance - Revenue + New Orders - Booked Closed
         running_balance = running_balance - revenue_forecast + new_order_fcst - booked_closed
         
+        # Ensure revenue portions are pure Python floats
         O2RE_Revenue_Fcst_TAT = to_python_float(O2RE_Revenue_Fcst_TAT)
         nonO2RE_Revenue_Fcst_TAT = to_python_float(nonO2RE_Revenue_Fcst_TAT)
         
+        # Update balances after revenue recognition
         running_balance_O2RE = running_balance_O2RE - O2RE_Revenue_Fcst_TAT
         running_balance_NonO2RE = running_balance_NonO2RE - nonO2RE_Revenue_Fcst_TAT
         
-        total_balance_after_revenue = running_balance_O2RE + running_balance_NonO2RE
-        if total_balance_after_revenue > 0:
-            o2re_proportion = running_balance_O2RE / total_balance_after_revenue
-            running_balance_O2RE = running_balance_O2RE + new_order_fcst * o2re_proportion
-            running_balance_NonO2RE = running_balance - running_balance_O2RE
-            if running_balance_NonO2RE < 0:
-                running_balance_NonO2RE = 0.0
-                running_balance_O2RE = running_balance
+        # Distribute new orders by O2RE/NonO2RE split from orders data (like PowerBI)
+        # Previously used balance proportion, which caused NonO2RE to collapse to 0 because
+        # NonO2RE has higher TAT rate and depletes faster, so it got fewer new orders.
+        # Using actual order mix preserves accuracy across forecast months.
+        order_split_total = new_order_fcst_O2Re + new_order_fcst_NonO2Re
+        if order_split_total > 0:
+            order_o2re_ratio = new_order_fcst_O2Re / order_split_total
+            order_nono2re_ratio = new_order_fcst_NonO2Re / order_split_total
+            running_balance_O2RE = running_balance_O2RE + new_order_fcst * order_o2re_ratio
+            running_balance_NonO2RE = running_balance_NonO2RE + new_order_fcst * order_nono2re_ratio
         else:
-            running_balance_O2RE = new_order_fcst * 0.5
-            running_balance_NonO2RE = new_order_fcst * 0.5
+            # Fallback when O2RE/NonO2RE split not available: use balance proportion
+            total_balance_after_revenue = running_balance_O2RE + running_balance_NonO2RE
+            if total_balance_after_revenue > 0:
+                o2re_proportion = running_balance_O2RE / total_balance_after_revenue
+                running_balance_O2RE = running_balance_O2RE + new_order_fcst * o2re_proportion
+                running_balance_NonO2RE = running_balance - running_balance_O2RE
+                if running_balance_NonO2RE < 0:
+                    running_balance_NonO2RE = 0.0
+                    running_balance_O2RE = running_balance
+            else:
+                running_balance_O2RE = running_balance_O2RE + new_order_fcst * 0.5
+                running_balance_NonO2RE = running_balance_NonO2RE + new_order_fcst * 0.5
 
         # Save results
+        # LM_Work_Hand_Balance: First month uses start_balance, subsequent months use previous month's CM_Work_Hand_Balance
+        # CM_Work_Hand_Balance: Updated balance after revenue and new orders
         result = {
             'Period': month,
             'LM_Work_Hand_Balance': round(lm_work_hand_balance, 2),
@@ -2581,8 +2833,10 @@ def main():
         }
         results.append(result)
 
+        # Update previous_month_cm_balance for next iteration
         previous_month_cm_balance = running_balance
 
+        # Display results - use to_python_float for extra safety
         print(f"  LM Work Hand Balance (Starting): ${to_python_float(lm_work_hand_balance):,.2f}")
         print(f"  CM Work Hand Balance (Updated): ${to_python_float(running_balance):,.2f}")
         print(f"  New Order Fcst: ${to_python_float(new_order_fcst):,.2f}")
@@ -2593,6 +2847,9 @@ def main():
         print(f"  Booked Closed: ${to_python_float(booked_closed):,.2f}")
         print(f"  Booked Accrual Same Month: ${to_python_float(booked_accrual_same_month):,.2f}")
         print(f"  -> Revenue Forecast: ${to_python_float(revenue_forecast):,.2f}")
+        # Debug: breakdown for PowerBI comparison (Revenue Forecast(om) = Rev fcst-tat + Booked closed + Booked accrual)
+        rev_fcst_tat_total = O2RE_Revenue_Fcst_TAT + nonO2RE_Revenue_Fcst_TAT
+        print(f"  [DEBUG] Rev fcst-tat total: ${rev_fcst_tat_total:,.2f} | O2RE+NonO2RE TAT: ${O2RE_Revenue_Fcst_TAT:,.2f}+${nonO2RE_Revenue_Fcst_TAT:,.2f}")
         
         # Calculate detailed forecast if enabled
         if DETAIL_OUTPUT_MODE:
@@ -2610,10 +2867,13 @@ def main():
                 )
                 
                 if detail_df is not None and len(detail_df) > 0:
+                    # Update previous_month_balances_dict for next iteration
+                    # Use key without Fiscal Year and Fiscal Month
                     lookup_key_cols = ['Recognition_Group', 'COU', 'COU Sub Unit', 'Service Group', 'POC Sub-Region']
                     lookup_key_cols = [col for col in lookup_key_cols if col in detail_df.columns]
                     
                     for _, row in detail_df.iterrows():
+                        # Create key without Fiscal Year/Month
                         group_key_values = []
                         for col in lookup_key_cols:
                             val = row.get(col)
@@ -2641,25 +2901,30 @@ def main():
 
     df_results = pd.DataFrame(results)
     print(df_results.to_string(index=False))
+    # Note: PowerBI "Total Revenue Forecast" (e.g. 109.2M) is typically for one month; compare with same period
     if len(results) > 1:
         total_rev = sum(r.get('Revenue_Forecast', 0) for r in results)
         print(f"\n  [INFO] Total Revenue Forecast (all {len(results)} months): ${total_rev:,.2f}")
 
     # Save results
     try:
+        # Generate timestamp for output filename
         timestamp = datetime.now().strftime('%Y%m%d_%H%M%S')
         
         if DETAIL_OUTPUT_MODE:
+            # DETAIL_OUTPUT_MODE: Save detailed results only
             if detailed_results:
                 output_file = os.path.join(base_path, f'forecast_report_detail_{timestamp}.xlsx')
             else:
                 output_file = os.path.join(base_path, f'forecast_report_detail_{timestamp}.xlsx')
         else:
+            # Non-DETAIL_OUTPUT_MODE: Save summary results
             output_file = os.path.join(base_path, f'forecast_report_summary_{timestamp}.xlsx')
             with pd.ExcelWriter(output_file, engine='openpyxl') as writer:
                 df_results.to_excel(writer, sheet_name='Summary', index=False)
             print(f"\n[OK] Summary results saved to: forecast_report_summary_{timestamp}.xlsx")
         
+        # Save detailed results to separate file
         if DETAIL_OUTPUT_MODE and detailed_results:
             print("\n" + "=" * 70)
             print("3. Saving Detailed Forecast Output")
@@ -2672,14 +2937,17 @@ def main():
                               'LM_Work_Hand_Balance', 'CM_Work_Hand_Balance', 'New_Order_Fcst', 
                               'O2Re_TAT_Rate', 'NonO2RE_TAT_Rate', 'Booked_Closed', 'Booked_Accrual_Same_Month', 'Revenue_Forecast']
                 
+                # Debug: Print column names before processing
                 print(f"  [DEBUG] df_detailed columns before processing: {list(df_detailed.columns)}")
                 print(f"  [DEBUG] Expected output_cols: {output_cols}")
                 
+                # Remove Fiscal Year and Fiscal Month if they exist
                 if 'Fiscal Year' in df_detailed.columns:
                     df_detailed = df_detailed.drop(columns=['Fiscal Year'])
                 if 'Fiscal Month' in df_detailed.columns:
                     df_detailed = df_detailed.drop(columns=['Fiscal Month'])
                 
+                # Debug: Print totals before processing
                 if 'LM_Work_Hand_Balance' in df_detailed.columns:
                     print(f"  [DEBUG] Before processing - df_detailed totals:")
                     print(f"    - LM_Work_Hand_Balance: {df_detailed['LM_Work_Hand_Balance'].sum():,.2f}")
@@ -2687,6 +2955,7 @@ def main():
                     print(f"    - Booked_Closed: {df_detailed['Booked_Closed'].sum():,.2f}")
                     print(f"    - Booked_Accrual_Same_Month: {df_detailed['Booked_Accrual_Same_Month'].sum():,.2f}")
                 
+                # Ensure all columns exist and fill missing values
                 for col in output_cols:
                     if col not in df_detailed.columns:
                         if 'Rate' in col or 'Balance' in col or 'Fcst' in col or 'Forecast' in col or 'Closed' in col or 'Accrual' in col:
@@ -2694,6 +2963,7 @@ def main():
                         else:
                             df_detailed[col] = ''
                 
+                # Fill NaN values
                 for col in output_cols:
                     if col in df_detailed.columns:
                         if 'Rate' in col or 'Balance' in col or 'Fcst' in col or 'Forecast' in col or 'Closed' in col or 'Accrual' in col:
@@ -2701,41 +2971,50 @@ def main():
                         else:
                             df_detailed[col] = df_detailed[col].fillna('')
                 
+                # Select columns in the correct order
                 df_detailed = df_detailed[output_cols].copy()
-
+                
+                # Debug: Print totals after selecting columns
                 print(f"  [DEBUG] After selecting columns - df_detailed totals:")
                 print(f"    - LM_Work_Hand_Balance: {df_detailed['LM_Work_Hand_Balance'].sum():,.2f}")
                 print(f"    - New_Order_Fcst: {df_detailed['New_Order_Fcst'].sum():,.2f}")
                 print(f"    - Booked_Closed: {df_detailed['Booked_Closed'].sum():,.2f}")
                 print(f"    - Booked_Accrual_Same_Month: {df_detailed['Booked_Accrual_Same_Month'].sum():,.2f}")
-
+                
+                # Round numeric columns
                 numeric_cols = ['LM_Work_Hand_Balance', 'CM_Work_Hand_Balance', 'New_Order_Fcst', 
                                'O2Re_TAT_Rate', 'NonO2RE_TAT_Rate', 'Booked_Closed', 'Booked_Accrual_Same_Month', 'Revenue_Forecast']
                 for col in numeric_cols:
                     if col in df_detailed.columns:
                         df_detailed[col] = pd.to_numeric(df_detailed[col], errors='coerce').fillna(0.0).round(2)
                 
+                # Debug: Print totals after rounding
                 print(f"  [DEBUG] After rounding - df_detailed totals:")
                 print(f"    - LM_Work_Hand_Balance: {df_detailed['LM_Work_Hand_Balance'].sum():,.2f}")
                 print(f"    - New_Order_Fcst: {df_detailed['New_Order_Fcst'].sum():,.2f}")
                 print(f"    - Booked_Closed: {df_detailed['Booked_Closed'].sum():,.2f}")
                 print(f"    - Booked_Accrual_Same_Month: {df_detailed['Booked_Accrual_Same_Month'].sum():,.2f}")
                 
+                # Save to separate file
                 timestamp = datetime.now().strftime('%Y%m%d_%H%M%S')
                 detail_output_file = os.path.join(base_path, f'forecast_report_detail_{timestamp}.xlsx')
                 with pd.ExcelWriter(detail_output_file, engine='openpyxl') as writer:
                     df_detailed.to_excel(writer, sheet_name='Detailed', index=False)
                     print(f"[OK] Detailed forecast saved: {len(df_detailed)} rows")
                     
+                    # Also save by month
                     for i, (month, detail_df) in enumerate(zip(FORECAST_MONTHS, detailed_results)):
                         if detail_df is not None and len(detail_df) > 0:
+                            # Ensure columns are in the correct order for each month
                             month_df = detail_df.copy()
                             
+                            # Remove Fiscal Year and Fiscal Month if they exist
                             if 'Fiscal Year' in month_df.columns:
                                 month_df = month_df.drop(columns=['Fiscal Year'])
                             if 'Fiscal Month' in month_df.columns:
                                 month_df = month_df.drop(columns=['Fiscal Month'])
                             
+                            # Ensure all columns exist
                             for col in output_cols:
                                 if col not in month_df.columns:
                                     if 'Rate' in col or 'Balance' in col or 'Fcst' in col or 'Forecast' in col or 'Closed' in col or 'Accrual' in col:
@@ -2743,6 +3022,7 @@ def main():
                                     else:
                                         month_df[col] = ''
                             
+                            # Fill NaN values
                             for col in output_cols:
                                 if col in month_df.columns:
                                     if 'Rate' in col or 'Balance' in col or 'Fcst' in col or 'Forecast' in col or 'Closed' in col or 'Accrual' in col:
@@ -2752,7 +3032,8 @@ def main():
                             
                             month_df = month_df[output_cols].copy()
                             
-                            numeric_cols = ['LM_Work_Hand_Balance', 'CM_Work_Hand_Balance', 'New_Order_Fcst',
+                            # Round numeric columns
+                            numeric_cols = ['LM_Work_Hand_Balance', 'CM_Work_Hand_Balance', 'New_Order_Fcst', 
                                            'O2Re_TAT_Rate', 'NonO2RE_TAT_Rate', 'Booked_Closed', 'Booked_Accrual_Same_Month', 'Revenue_Forecast']
                             for col in numeric_cols:
                                 if col in month_df.columns:
@@ -2775,6 +3056,149 @@ def main():
     print("\nDone!")
     return df_results
 
+def test_turnover_rate_calculation():
+    """
+    Standalone test function for turnover_rate calculation.
+    Usage: Set TEST_TURNOVER_RATE_ONLY = True at the top of the file to run only this function.
+    """
+    print("=" * 80)
+    print("TESTING TURNOVER RATE CALCULATION ONLY")
+    print("=" * 80)
+    
+    try:
+        print("\n[1/4] Loading TAT data...")
+        tat_file_path = resolve_data_file('TAT Rate.xlsx')
+        df_tat_region, df_tat_table = load_tat_data(tat_file_path)
+        if df_tat_region is None and df_tat_table is None:
+            print("  [ERROR] Failed to load TAT data")
+            return
+        
+        print(f"  [OK] df_tat_region: {len(df_tat_region) if df_tat_region is not None else 0} rows")
+        print(f"  [OK] df_tat_table: {len(df_tat_table) if df_tat_table is not None else 0} rows")
+        
+        # Check KeyMatch columns in TAT data
+        if df_tat_region is not None:
+            print(f"  df_tat_region columns: {list(df_tat_region.columns)}")
+            if 'KeyMatch(region)' in df_tat_region.columns:
+                print(f"  KeyMatch(region) sample values: {df_tat_region['KeyMatch(region)'].head(3).tolist()}")
+            if 'Avg Rate(Region)' in df_tat_region.columns:
+                print(f"  Avg Rate(Region) sample values: {df_tat_region['Avg Rate(Region)'].head(3).tolist()}")
+        
+        if df_tat_table is not None:
+            print(f"  df_tat_table columns: {list(df_tat_table.columns)}")
+            if 'KeyMatch(subregion)' in df_tat_table.columns:
+                print(f"  KeyMatch(subregion) sample values: {df_tat_table['KeyMatch(subregion)'].head(3).tolist()}")
+            if 'Avg Rate' in df_tat_table.columns:
+                print(f"  Avg Rate sample values: {df_tat_table['Avg Rate'].head(3).tolist()}")
+        
+        # Load LM WOH detail data
+        print("\n[2/4] Loading LM Work On Hand detail data...")
+        # Use CUTOFF_DATE from configuration (defined at top of file)
+        lm_woh_result = load_lm_work_on_hand_from_db(return_detail=True, cutoff_date=CUTOFF_DATE)
+        
+        # load_lm_work_on_hand_from_db returns a tuple: (total, total_o2re, total_nono2re, detail_df)
+        if isinstance(lm_woh_result, tuple) and len(lm_woh_result) == 4:
+            total, total_o2re, total_nono2re, lm_woh_detail_df = lm_woh_result
+            print(f"  [OK] Loaded totals: Total={total:,.2f}, O2RE={total_o2re:,.2f}, NonO2RE={total_nono2re:,.2f}")
+        else:
+            lm_woh_detail_df = lm_woh_result
+        
+        if lm_woh_detail_df is None or (isinstance(lm_woh_detail_df, pd.DataFrame) and len(lm_woh_detail_df) == 0):
+            print("  [ERROR] Failed to load LM WOH detail data")
+            return
+        
+        if not isinstance(lm_woh_detail_df, pd.DataFrame):
+            print(f"  [ERROR] lm_woh_detail_df is not a DataFrame: {type(lm_woh_detail_df)}")
+            return
+        
+        print(f"  [OK] lm_woh_detail_df: {len(lm_woh_detail_df)} rows")
+        print(f"  lm_woh_detail_df columns: {list(lm_woh_detail_df.columns)}")
+        
+        if len(lm_woh_detail_df) < 10:
+            print(f"  [WARNING] lm_woh_detail_df has very few rows ({len(lm_woh_detail_df)}), this may cause matching issues")
+        
+        # Check KeyMatch columns in lm_woh_detail_df
+        keymatch_region_col = find_column(lm_woh_detail_df, ['KeyMatch(region)', 'keymatch(region)'])
+        keymatch_subregion_col = find_column(lm_woh_detail_df, ['KeyMatch(subregion)', 'keymatch(subregion)'])
+        
+        if keymatch_region_col:
+            print(f"  KeyMatch(region) column found: {keymatch_region_col}")
+            unique_region = lm_woh_detail_df[keymatch_region_col].dropna().unique()
+            print(f"  KeyMatch(region) unique count: {len(unique_region)}")
+            print(f"  KeyMatch(region) sample values: {unique_region[:5].tolist()}")
+        else:
+            print("  [WARNING] KeyMatch(region) column not found")
+            # Try to find KeyMatch column (without region/subregion suffix)
+            keymatch_col = find_column(lm_woh_detail_df, ['KeyMatch', 'keymatch'])
+            if keymatch_col:
+                print(f"  Found KeyMatch column (without suffix): {keymatch_col}")
+        
+        if keymatch_subregion_col:
+            print(f"  KeyMatch(subregion) column found: {keymatch_subregion_col}")
+            unique_subregion = lm_woh_detail_df[keymatch_subregion_col].dropna().unique()
+            print(f"  KeyMatch(subregion) unique count: {len(unique_subregion)}")
+            print(f"  KeyMatch(subregion) sample values: {unique_subregion[:5].tolist()}")
+        else:
+            print("  [WARNING] KeyMatch(subregion) column not found")
+            # Try to find KeyMatch column (without region/subregion suffix)
+            keymatch_col = find_column(lm_woh_detail_df, ['KeyMatch', 'keymatch'])
+            if keymatch_col:
+                print(f"  Found KeyMatch column (without suffix): {keymatch_col}")
+        
+        # Convert Month and Fiscal Month columns to string
+        print("\n[3/4] Converting Month and Fiscal Month columns to string...")
+        month_col = find_column(lm_woh_detail_df, ['Month', 'month', 'Fiscal Month', 'fiscal_month'])
+        if month_col:
+            lm_woh_detail_df[month_col] = lm_woh_detail_df[month_col].astype(str).str.replace('.0', '', regex=False).str.replace('.00000', '', regex=False).str.strip()
+            print(f"  [OK] Converted {month_col} to string")
+        
+        fiscal_month_col = find_column(lm_woh_detail_df, ['Fiscal Month', 'Fiscal Month Cut off Month (groups)'])
+        if fiscal_month_col:
+            lm_woh_detail_df[fiscal_month_col] = lm_woh_detail_df[fiscal_month_col].astype(str).str.replace('.0', '', regex=False).str.replace('.00000', '', regex=False).str.strip()
+            print(f"  [OK] Converted {fiscal_month_col} to string")
+        
+        # Service Line Code is string type (not int/decimal): ensure string and normalize display
+        if 'Service Line Code' in lm_woh_detail_df.columns:
+            def _slc_str_only(val):
+                if pd.isna(val):
+                    return ''
+                s = str(val).strip()
+                if '.' in s:
+                    s = s.rstrip('0').rstrip('.')
+                return s
+            lm_woh_detail_df['Service Line Code'] = lm_woh_detail_df['Service Line Code'].astype(str).apply(_slc_str_only)
+            print(f"  [OK] Service Line Code kept as string type (normalized)")
+        
+        _, region_mapping_df = load_lookup_tables()
+        year = 2026
+        month_num = 1
+        print("\n[4/4] Calculating turnover rates...")
+        print(f"  Forecast: {year}-{month_num:02d}")
+        print(f"  Looking for TAT data: year={year} or {year-1}, month={month_num}")
+        turnover_rate, non_o2re_turnover_rate = merge_tat_data_and_calculate_rates(
+            lm_woh_detail_df, df_tat_region, df_tat_table, year, month_num,
+            region_mapping_df=region_mapping_df
+        )
+        print("\n" + "=" * 80)
+        print("RESULTS (forecast):")
+        print("=" * 80)
+        print(f"  O2RE Turnover Rate: {turnover_rate:.4f} ({turnover_rate*100:.2f}%)")
+        print(f"  NonO2RE Turnover Rate: {non_o2re_turnover_rate:.4f} ({non_o2re_turnover_rate*100:.2f}%)")
+        print("=" * 80)
+        return turnover_rate, non_o2re_turnover_rate
+        
+    except Exception as e:
+        print(f"\n[ERROR] Exception in test_turnover_rate_calculation: {e}")
+        import traceback
+        traceback.print_exc()
+        return None, None
+
+# Set this to True to run only the turnover rate test function
+TEST_TURNOVER_RATE_ONLY = False
+
 if __name__ == "__main__":
-    result = main()
+    if TEST_TURNOVER_RATE_ONLY:
+        result = test_turnover_rate_calculation()
+    else:
+        result = main()
 
